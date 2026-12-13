@@ -23,10 +23,19 @@ tested against a simulated camera.
 The camera and the Pi must be in the same subnet, because the camera finds the Pi by broadcast.
 
 Reading a file's details takes about a quarter of a second, so reading a full card (4000 photos) takes about 17
-minutes. The camera adds new photos at the end of its list, also after photos were deleted, so the Pi reads from the
-newest file backwards and stops at the first one it already copied (quick scan, usually under a second). It reads the
-whole card on the first transfer, after *Copy again* in the History tab, every 30 days and on request (*Full scan* in
-the Cameras tab). Quick scanning can be turned off in Settings.
+minutes, and the X-E2 stops answering about 12 minutes into a session. So the Pi copies each new file as soon as it
+finds it and remembers where it stopped; the next PC AUTO SAVE continues there. A big card is copied over several
+sessions.
+
+The camera adds new photos at the end of its list, also after photos were deleted, so normally the Pi only checks
+the file where the last transfer stopped and copies everything after it (usually under a second). If that file has
+moved (photos before it were deleted), it reads from the newest file backwards to the first one it already copied
+(quick scan). It walks the whole card on the first transfer, after *Copy again* in the History tab, every 30 days, on
+request (*Full scan* in the Cameras tab), and when none of the newest 400 files was copied yet. Quick scanning can be
+turned off in Settings.
+
+Start PC AutoSave with *PC AUTO SAVE* in the camera's wireless menu, not *Wireless communication* (that one is for the
+phone app and never finds the Pi).
 
 ## Install on a Raspberry Pi
 

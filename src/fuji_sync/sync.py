@@ -25,6 +25,9 @@ from fuji_sync.nas import NasError, NasManager
 
 logger = logging.getLogger(__name__)
 
+QUICK_SCAN_LIMIT = 400  # newest files a quick scan reads looking for a copied one (about 100 s) before it gives up
+KEEPALIVE_EVERY = 20  # PC AutoSave polls the events list now and then while reading object infos
+
 
 class Busy(RuntimeError):
     pass
@@ -137,6 +140,10 @@ def file_key(obj: ObjectInfo) -> FileKey:
     return obj.filename, obj.captured.isoformat() if obj.captured else "", obj.size
 
 
+def cursor_key(obj: ObjectInfo) -> str:
+    return "|".join(map(str, file_key(obj)))
+
+
 def destination(target_dir: Path, layout: str, camera: Camera, obj: ObjectInfo) -> Path:
     captured = obj.captured
     rel = layout.format(
@@ -147,6 +154,33 @@ def destination(target_dir: Path, layout: str, camera: Camera, obj: ObjectInfo) 
     )
     parts = [safe_name(p) for p in Path(rel).parts if p not in ("", ".", "..", "/", "\\")]
     return target_dir.joinpath(*parts, safe_name(obj.filename))
+
+
+def same_content(a: Path, b: Path, chunk: int = 1024 * 1024) -> bool:
+    if a.stat().st_size != b.stat().st_size:
+        return False
+    with a.open("rb") as fa, b.open("rb") as fb:
+        while True:
+            block = fa.read(chunk)
+            if block != fb.read(chunk):
+                return False
+            if not block:
+                return True
+
+
+def place(part: Path, dest: Path) -> Path:
+    """Move a finished download to `dest`, never over a different file: file numbers repeat (FRAME NO. RENEW, after
+    DSCF9999, a new card), so two photos can share a name and folder. Then the new one becomes DSCF0001_2.JPG etc.
+    If the same photo is there already (copied before, then "Copy again"), it is kept and the download dropped."""
+    candidate, n = dest, 1
+    while candidate.exists():
+        if same_content(part, candidate):
+            part.unlink()
+            return candidate
+        n += 1
+        candidate = dest.with_name(f"{dest.stem}_{n}{dest.suffix}")
+    os.replace(part, candidate)
+    return candidate
 
 
 class SyncService:
@@ -284,8 +318,15 @@ class SyncService:
         except SessionEnded as e:
             job.end_step(e)
             job.phase = "ended"
-            job.error = (f"The camera ended the transfer after {job.files_done} of {job.files_new} file(s) "
-                         "(cancelled on the camera, or the connection was lost).")
+            job.error = (f"The camera ended the transfer after {job.files_done} file(s) "
+                         "(cancelled on the camera, or the connection was lost). The next transfer continues.")
+        except (TimeoutError, ConnectionError) as e:
+            minutes = (time.time() - job.started_at) / 60
+            logger.warning("camera %s stopped answering %.1f minutes into the session: %r", camera.name, minutes, e)
+            job.end_step(e)
+            job.phase = "ended"
+            job.error = (f"The camera stopped answering after {job.files_done} file(s), {minutes:.0f} minutes into "
+                         "the session. The next transfer continues where this one stopped.")
         except Exception as e:
             logger.exception("transfer from %s failed", camera.name)
             job.end_step(e)
@@ -317,6 +358,11 @@ class SyncService:
         await session.finish()
 
     async def _run(self, job: Job, session: AutoSaveSession, camera: Camera) -> None:
+        """Walk the card from a start handle to the newest file, copying (or marking) each new file right away.
+
+        After every file a cursor is saved: the camera may end the session at any time (the X-E2 stopped answering
+        about 12 minutes in), and the next transfer then continues there instead of reading the card again.
+        """
         cfg = self.config.config
         if not camera.enabled:
             job.step("skip", f"{camera.name} is disabled; nothing is copied")
@@ -331,48 +377,67 @@ class SyncService:
             job.step("nas", f"{cfg.nas.target_dir} is writable, {nas_status.free_bytes / 1024**3:.1f} GB free")
 
         job.phase = "listing"
-        new, full = await self._scan(job, session, camera)
-        new.sort(key=lambda o: (o.captured is None, o.captured or 0, o.filename))
-        job.files_found, job.files_new = session.object_count, len(new)
+        count = job.files_found = session.object_count
+        first, full, read = await self._start(job, session, camera)
+        mark = camera.mark_existing
+        total = count - first + 1
+        done_keys = self.db.transferred_keys(camera.camera_id)
+        job.list_total, job.list_done = total, 0
 
-        if camera.mark_existing:
-            job.step("mark", f"Marking {len(new)} file(s) as copied without copying them")
-            self.db.add_transferred_many(camera.camera_id, [file_key(o) for o in new])
-            self.db.update_camera(camera.camera_id, mark_existing=False)
+        job.phase = "marking" if mark else "transferring"
+        step = "mark" if mark else "transfer"
+        job.step(step, f"Checking {total} file(s), from file {first} of {count} on" if total else "No new files")
+        since_poll = 0
+        for index, handle in enumerate(range(first, count + 1), start=1):
+            obj = read.pop(handle, None) or await session.object_info(handle)
+            since_poll += 1
+            key = file_key(obj)
+            if key not in done_keys:
+                job.files_new += 1
+                if mark:
+                    self.db.add_transferred_many(camera.camera_id, [key])
+                else:
+                    free = nas_status.free_bytes
+                    if free is not None and job.bytes_done + obj.size > free:
+                        raise NasError(f"Not enough space on the NAS for {obj.filename}: "
+                                       f"{(free - job.bytes_done) / 1024**3:.1f} GB free")
+                    job.queue_index = index
+                    job.step(step, f"File {index} of {total}: {obj.filename}")
+                    await session.set_progress(index - 1, total)  # as PC AutoSave: before each file
+                    dest = destination(cfg.nas.target_dir, cfg.storage.layout, camera, obj)
+                    dest = await self._transfer(job, session, obj, dest)
+                    self.db.add_transferred(camera.camera_id, *key, str(dest))
+                    job.files_done += 1
+                    job.bytes_done += obj.size
+                    since_poll = 0
+                done_keys.add(key)
+            self.db.set_cursor(camera.camera_id, handle, cursor_key(obj), full)
+            job.list_done = index
+            if mark:
+                job.step(step, f"{index} of {total} checked, {job.files_new} marked as copied")
+            if since_poll >= KEEPALIVE_EVERY:
+                await session.poll_events()
+                since_poll = 0
+        job.current = None
+
+        if full:
+            # Only now: a file in the middle of the card that was not copied would be missed by a quick scan
             self.db.record_full_scan(camera.camera_id)
+            cam = self.db.get_camera(camera.camera_id)
+            if cam and cam.cursor_handle is not None:
+                self.db.set_cursor(camera.camera_id, cam.cursor_handle, cam.cursor_key or "", False)
+        if mark:
+            self.db.update_camera(camera.camera_id, mark_existing=False)
             await self._finish(job, session, 0, 0)
-            job.message = (f"Marked {len(new)} file(s) on {camera.name} as copied. "
+            job.message = (f"Marked {job.files_new} file(s) on {camera.name} as copied. "
                            "From now on only new photos are transferred.")
             return
-
-        needed = sum(o.size for o in new)
-        if nas_status.free_bytes is not None and needed > nas_status.free_bytes:
-            raise NasError(f"Not enough space on the NAS: need {needed / 1024**3:.1f} GB, "
-                           f"{nas_status.free_bytes / 1024**3:.1f} GB free")
-
-        job.phase = "transferring"
-        if new:
-            job.step("transfer", f"{len(new)} new file(s)")
-        for index, obj in enumerate(new, start=1):
-            job.queue_index = index
-            await session.set_progress(index - 1, len(new))
-            dest = destination(cfg.nas.target_dir, cfg.storage.layout, camera, obj)
-            job.step("transfer", f"File {index} of {len(new)}: {obj.filename}")
-            await self._transfer(job, session, obj, dest)
-            filename, captured, size = file_key(obj)
-            self.db.add_transferred(camera.camera_id, filename, captured, size, str(dest))
-            job.files_done += 1
-            job.bytes_done += obj.size
-        job.current = None
-        if full:
-            # Only now: a file found in the middle of the card and not copied would be missed by a quick scan
-            self.db.record_full_scan(camera.camera_id)
-        await self._finish(job, session, len(new), len(new))
-        job.message = f"Transferred {job.files_done} file(s) from {camera.name}" if new else \
+        await self._finish(job, session, total, total)
+        job.message = f"Transferred {job.files_done} file(s) from {camera.name}" if job.files_done else \
             f"No new files on {camera.name}"
 
     def _full_scan_reason(self, camera: Camera) -> str | None:
-        """Why the next scan must read the whole card, or None for a quick scan."""
+        """Why the card must be walked from the first file, or None for a quick scan."""
         scan = self.config.config.scan
         if not scan.quick:
             return "quick scan is off"
@@ -386,44 +451,78 @@ class SyncService:
             return f"no full scan for {scan.full_every_days} days"
         return None
 
-    async def _scan(self, job: Job, session: AutoSaveSession, camera: Camera) -> tuple[list[ObjectInfo], bool]:
-        """The files not copied yet, and whether the whole card was read.
+    async def _start(self, job: Job, session: AutoSaveSession, camera: Camera) -> tuple[int, bool, dict]:
+        """The first handle to look at, whether this is a full scan, and the ObjectInfos read on the way.
 
-        The camera adds new files at the end of its list, also after photos were deleted elsewhere on the card
-        (docs/protocol.md). So a quick scan reads backwards from the newest file and stops at the first
-        `stop_after` already copied ones: the new files are the block after them. A full scan reads every file; it is
-        needed when a file in the middle is not in the list (see _full_scan_reason and the "Copy again" API).
+        1. A full scan from file 1 when one is due (_full_scan_reason), or the rest of one that was cut off.
+        2. The cursor from the last transfer, if the file there is still the same: the camera adds new files at the
+           end, also after photos were deleted elsewhere (docs/protocol.md), so everything after it is new.
+        3. Otherwise (photos before the cursor were deleted) a quick scan: read backwards from the newest file to
+           the first `stop_after` already copied ones. If none turns up among the newest QUICK_SCAN_LIMIT, walk the
+           whole card instead of spending the session on reading.
         """
         scan = self.config.config.scan
         count = session.object_count
-        done_keys = self.db.transferred_keys(camera.camera_id)
         reason = self._full_scan_reason(camera)
-        job.scan, job.scan_note = ("full", reason) if reason else ("quick", "")
-        job.list_total = count
-        job.step("list", f"Reading all {count} file(s): {reason}" if reason else
-                 f"Reading the newest of {count} file(s)...")
-        new: list[ObjectInfo] = []
-        read = in_a_row = 0
-        async for obj in session.iter_objects(newest_first=reason is None):
-            read += 1
-            job.list_done = read
-            if file_key(obj) not in done_keys:
-                new.append(obj)
-                in_a_row = 0
-            elif reason is None:
+        read: dict[int, ObjectInfo] = {}
+        handle = camera.cursor_handle
+        cursor_ok = False
+        if reason and not camera.cursor_full:
+            handle = None  # start again at file 1; no need to check the cursor
+        if handle is not None and 0 < handle <= count and camera.cursor_key:
+            job.step("list", f"Checking where the last transfer stopped (file {handle} of {count})")
+            cursor_ok = cursor_key(await session.object_info(handle)) == camera.cursor_key
+
+        if reason:
+            if cursor_ok and camera.cursor_full:
+                job.scan, job.scan_note = "full", f"{reason}, continued at file {handle + 1}"
+                job.step("list", f"Full scan ({reason}): continuing at file {handle + 1} of {count}")
+                return handle + 1, True, read
+            job.scan, job.scan_note = "full", reason
+            job.step("list", f"Full scan of {count} file(s): {reason}")
+            return 1, True, read
+        if cursor_ok:
+            job.scan = "full" if camera.cursor_full else "quick"
+            job.scan_note = f"continued at file {handle + 1}" if camera.cursor_full else ""
+            job.step("list", f"{count - handle} new file(s) after file {handle}")
+            return handle + 1, camera.cursor_full, read
+
+        done_keys = self.db.transferred_keys(camera.camera_id)
+        job.list_total = min(count, QUICK_SCAN_LIMIT)
+        job.step("list", f"Reading the newest of {count} file(s)...")
+        in_a_row = 0
+        first = None
+        for h in range(count, max(0, count - QUICK_SCAN_LIMIT), -1):
+            obj = read[h] = await session.object_info(h)
+            job.list_done = len(read)
+            if file_key(obj) in done_keys:
                 in_a_row += 1
                 if in_a_row >= scan.stop_after:
+                    first = h + in_a_row
                     break
-            job.step("list", f"Reading file list: {read} of {count}, {len(new)} new" if reason else
-                     f"Reading the newest files: {read} read, {len(new)} new")
-        full = read == count
-        job.step("list", f"{read} of {count} file(s) read ({'full' if full else 'quick'} scan), {len(new)} new")
-        return new, full
+            else:
+                in_a_row = 0
+            if len(read) % KEEPALIVE_EVERY == 0:
+                await session.poll_events()
+            job.step("list", f"Reading the newest files: {len(read)} read")
+        if first is None and len(read) == count:
+            first = 1  # every file is new
+        if first is None:
+            note = f"no copied file among the newest {QUICK_SCAN_LIMIT}"
+            job.scan, job.scan_note = "full", note
+            job.step("list", f"Full scan of {count} file(s): {note}")
+            return 1, True, read
+        job.scan, job.scan_note = "quick", ""
+        job.step("list", f"{len(read)} newest file(s) read, {count - first + 1} new")
+        return first, first == 1, read
 
-    async def _transfer(self, job: Job, session: AutoSaveSession, obj: ObjectInfo, dest: Path) -> None:
-        """Copy into `<dest>.part`, resuming a part left by an interrupted transfer, then rename."""
+    async def _transfer(self, job: Job, session: AutoSaveSession, obj: ObjectInfo, dest: Path) -> Path:
+        """Copy into a .part file, resuming one left by an interrupted transfer, then rename it to `dest`, or to a
+        free name if a different file is there already. Returns where the file ended up."""
         dest.parent.mkdir(parents=True, exist_ok=True)
-        part = dest.with_name(dest.name + ".part")
+        # Named after the capture time too: two photos with the same file name must not resume into each other
+        stamp = obj.captured.strftime("%Y%m%dT%H%M%S") if obj.captured else "undated"
+        part = dest.with_name(f"{dest.name}.{stamp}.part")
         offset = part.stat().st_size if part.exists() else 0
         if offset > obj.size:
             offset = 0
@@ -432,7 +531,7 @@ class SyncService:
             fp.seek(offset)
             fp.truncate()
             try:
-                async for chunk in session.download(obj, offset):
+                async for chunk in session.download(obj, offset, check=False):
                     await asyncio.to_thread(fp.write, chunk)
                     progress.bytes_done += len(chunk)
             finally:
@@ -440,4 +539,4 @@ class SyncService:
                 await asyncio.to_thread(os.fsync, fp.fileno())
         if progress.bytes_done != obj.size:
             raise IOError(f"{obj.filename}: got {progress.bytes_done} of {obj.size} bytes")
-        os.replace(part, dest)
+        return await asyncio.to_thread(place, part, dest)

@@ -196,12 +196,19 @@ the firmware update changes nothing for us, and the movie error is still on the 
 - Whether ObjectInfo can be read faster on a full card (pipelining, or GetObjectHandles 0x1007 /
   GetObjectPropList, which PC AutoSave never uses).
 - Camera timeout when the destination is slow (NAS write stalls).
+- Session length: on 2026-12-13 (card with 4595 files, firmware 4.11) the X-E2 stopped answering about 12 minutes
+  into the session, in the middle of reading the file list or right after it, while we were still sending requests,
+  and showed "completed". Whether this is a fixed limit is not known yet. fuji_sync therefore copies each file as
+  it reads it and keeps a cursor (last handled handle and its file), so the next session continues there.
 - Whether `GetDeviceInfo` (serial number) is allowed in AutoSave mode; PC AutoSave never calls it.
 - Whether the camera really puts new files into freed places (the handle 9 observation), and whether file order
   otherwise follows shooting order on a card with many folders. On 2026-11-01 (firmware 4.11), deleting 2 photos and
   shooting 2 put the new ones at the end (handles 10 and 11 of 11); the count check saw the deletion and read the card.
-  Deleting DSCF2097 from the middle of the card and shooting one also put the new photo (DSCF2105) at the end. So
-  with firmware 4.11 new files seem to be appended; the 2016 handle 9 observation (firmware 3.00) is unexplained.
+  Deleting DSCF2097 from the middle of the card and shooting one also put the new photo (DSCF2105) at the end. On a
+  card that holds two photos: shoot 2112 and 2113, delete 2112, shoot 2114, delete 2113, shoot 2115. A quick scan
+  stopping at the first known file read handle 2 = DSCF2115 (new) and handle 1 = DSCF2114, so DSCF2115 did not take
+  the freed place. So with firmware 4.11 new files are appended; the 2016 handle 9 observation (firmware 3.00) is
+  unexplained.
 
 `GetStorageInfo` (0x1005), which PC AutoSave never calls, is answered with OK but no data at all in AutoSave mode
 (X-E2, firmware 4.11, 2026-11-01). So the card's free space can't be used to notice files outside the scanned end.

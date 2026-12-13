@@ -173,7 +173,7 @@ async def test_stop_then_resume(service, db, ports, files, target, monkeypatch):
         log, job = await autosave(service, camera)
         assert job.phase == "stopped" and job.files_done == 2
         assert log.progress[-1].endswith(":ERR(-1)") and log.ended_by == "client"
-        part = target / "Fujifilm/X-E2 TEST/2026-10-31/DSCF2094.MOV.part"
+        part = target / "Fujifilm/X-E2 TEST/2026-10-31/DSCF2094.MOV.20261031T153810.part"
         assert part.stat().st_size == 0x100000
 
         monkeypatch.setattr(sync_module, "FileProgress", sync_module.FileProgress.__mro__[1])
@@ -289,9 +289,8 @@ def card(n: int, size: int = 1000) -> list[FakeFile]:
 
 
 def info_reads(log) -> int:
-    """ObjectInfo reads for the file list (each download reads its file's info once more)."""
-    downloads = len({p[0] for op, p in log.requests if op == Op.GET_PARTIAL_OBJECT})
-    return sum(op == Op.GET_OBJECT_INFO for op, _ in log.requests) - downloads
+    """ObjectInfo reads: each file on the card costs one, so they show how much of the card was walked."""
+    return sum(op == Op.GET_OBJECT_INFO for op, _ in log.requests)
 
 
 async def test_quick_scan_reads_only_the_newest_files(service, db, ports, target):
@@ -303,7 +302,7 @@ async def test_quick_scan_reads_only_the_newest_files(service, db, ports, target
         files += [FakeFile(f"DSCF01{i:02d}.JPG", b"new", datetime(2026, 10, 2)) for i in range(2)]
         log, job = await autosave(service, camera)
         assert (job.scan, job.files_new, job.files_done) == ("quick", 2, 2)
-        assert info_reads(log) == 2 + 1  # the new ones, then the first already copied one
+        assert info_reads(log) == 1 + 2  # the file at the cursor, then the new ones
 
         log, job = await autosave(service, camera)
         assert (job.scan, job.files_new, info_reads(log)) == ("quick", 0, 1)
@@ -388,6 +387,103 @@ async def test_periodic_full_scan_and_quick_scan_off(service, db, config, ports,
         assert (job.scan, job.scan_note, info_reads(log)) == ("full", "quick scan is off", 10)
 
 
+# Sessions cut short: the X-E2 stopped answering about 12 minutes into a session on a card with 4595 files
+
+
+async def test_cut_off_transfer_continues_at_the_cursor(service, db, ports, target):
+    files = card(20)
+    async with FakeCamera(files, ports=ports, cancel_after_requests=40) as camera:
+        log, job = await autosave(service, camera)
+        assert job.phase == "ended" and 0 < job.files_done < 20
+        cam = db.get_camera(CAMERA_ID)
+        assert cam.cursor_full and cam.last_full_scan_at is None
+        assert cam.cursor_handle == job.files_done  # every file is new, so each handled one was copied
+
+        camera.cancel_after_requests = None
+        log, job = await autosave(service, camera)
+        assert (job.phase, job.scan) == ("done", "full") and "continued at file" in job.scan_note
+        assert job.files_done == 20 - cam.cursor_handle
+        assert info_reads(log) == 1 + job.files_done  # the cursor, then only the rest of the card
+        assert db.get_camera(CAMERA_ID).last_full_scan_at is not None
+    assert len(nas_files(target)) == 20
+
+
+async def test_camera_that_stops_answering(service, db, ports, target, monkeypatch):
+    files = card(5)
+    original = sync_module.SyncService._transfer
+    calls = 0
+
+    async def silent_after_two(self, job, session, obj, dest):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise TimeoutError()
+        return await original(self, job, session, obj, dest)
+
+    monkeypatch.setattr(sync_module.SyncService, "_transfer", silent_after_two)
+    async with FakeCamera(files, ports=ports) as camera:
+        log, job = await autosave(service, camera)
+        assert job.phase == "ended" and "stopped answering after 2 file(s)" in job.error
+        assert "continues where this one stopped" in job.error
+        log, job = await autosave(service, camera)
+    assert (job.phase, job.files_done) == ("done", 3)
+    assert len(nas_files(target)) == 5
+
+
+async def test_big_unknown_card_is_walked_from_the_start(service, db, ports, target, monkeypatch):
+    """Only the oldest files copied: the quick scan gives up after QUICK_SCAN_LIMIT and copies while it reads."""
+    monkeypatch.setattr(sync_module, "QUICK_SCAN_LIMIT", 5)
+    files = card(20)
+    db.register_camera(CAMERA_ID, "X-E2")
+    db.record_full_scan(CAMERA_ID)
+    for f in files[:2]:
+        db.add_transferred(CAMERA_ID, f.filename, f.captured.isoformat(), len(f.data), "")
+    async with FakeCamera(files, ports=ports) as camera:
+        log, job = await autosave(service, camera)
+    assert (job.scan, job.scan_note) == ("full", "no copied file among the newest 5")
+    assert (job.files_new, job.files_done) == (18, 18)
+    assert info_reads(log) == 20  # the newest five are not read twice
+
+
+async def test_photos_deleted_before_the_cursor(service, db, ports, target):
+    files = card(30)
+    async with FakeCamera(files, ports=ports) as camera:
+        await autosave(service, camera)
+        del files[-1]  # the file at the cursor
+        files.append(FakeFile("DSCF0100.JPG", b"new", datetime(2026, 10, 2)))
+        log, job = await autosave(service, camera)
+    assert (job.scan, job.files_done) == ("quick", 1)
+    assert info_reads(log) == 1 + 2  # the cursor (now another file), then backwards to the first copied one
+
+
+async def test_skip_card_continues_after_a_cut(service, db, ports, target):
+    files = card(30)
+    db.register_camera(CAMERA_ID, "X-E2", mark_existing=True)
+    async with FakeCamera(files, ports=ports, cancel_after_requests=20) as camera:
+        log, job = await autosave(service, camera)
+        assert job.phase == "ended" and db.get_camera(CAMERA_ID).mark_existing
+        marked = db.list_transferred(CAMERA_ID)[1]
+        assert 0 < marked < 30
+
+        camera.cancel_after_requests = None
+        log, job = await autosave(service, camera)
+        assert job.phase == "done" and job.files_new == 30 - marked
+        assert info_reads(log) == 1 + 30 - marked
+    cam = db.get_camera(CAMERA_ID)
+    assert not cam.mark_existing and cam.last_full_scan_at is not None
+    assert db.list_transferred(CAMERA_ID)[1] == 30 and nas_files(target) == {}
+
+
+def test_buttons_reset_the_cursor(db):
+    db.register_camera(CAMERA_ID, "X-E2")
+    db.set_cursor(CAMERA_ID, 10, "x", False)
+    db.update_camera(CAMERA_ID, full_scan=True)
+    assert db.get_camera(CAMERA_ID).cursor_handle is None
+    db.set_cursor(CAMERA_ID, 10, "x", False)
+    db.reset_transferred()
+    assert db.get_camera(CAMERA_ID).cursor_handle is None
+
+
 def test_old_databases_are_upgraded(tmp_path):
     """Before quick scan (no scan columns), and from the first quick scan version (count columns, now unused)."""
     import sqlite3
@@ -413,3 +509,42 @@ def test_scan_settings_and_full_scan_flag(client, config, db):
     db.register_camera(CAMERA_ID, "X-E2")
     assert client.patch(f"/api/cameras/{CAMERA_ID}", json={"full_scan": True}).status_code == 200
     assert client.get("/api/cameras").json()["cameras"][0]["full_scan"] is True
+
+
+# Same file name twice
+
+
+async def test_two_photos_with_the_same_name_are_both_kept(service, db, ports, target):
+    """Repeated file numbers (FRAME NO. RENEW, after DSCF9999): the second photo must not overwrite the first."""
+    first = FakeFile("DSCF0001.JPG", b"first photo", datetime(2026, 11, 1, 9, 0))
+    second = FakeFile("DSCF0001.JPG", b"second photo", datetime(2026, 11, 1, 17, 0))
+    async with FakeCamera([first], ports=ports) as camera:
+        await autosave(service, camera)
+        camera.files[:] = [second]
+        log, job = await autosave(service, camera)
+    folder = "Fujifilm/X-E2 TEST/2026-11-01"
+    assert nas_files(target) == {f"{folder}/DSCF0001.JPG": b"first photo", f"{folder}/DSCF0001_2.JPG": b"second photo"}
+    paths = sorted(Path(f.nas_path).name for f in db.list_transferred(CAMERA_ID)[0])
+    assert paths == ["DSCF0001.JPG", "DSCF0001_2.JPG"]
+
+
+async def test_copy_again_does_not_duplicate(service, db, ports, files, target):
+    async with FakeCamera(files, ports=ports) as camera:
+        await autosave(service, camera)
+        entry = next(f for f in db.list_transferred(CAMERA_ID)[0] if f.filename == "DSCF2090.JPG")
+        db.delete_transferred(entry.id)
+        log, job = await autosave(service, camera)
+    assert job.files_done == 1 and len(nas_files(target)) == 3
+    assert db.list_transferred(CAMERA_ID, search="DSCF2090")[0][0].nas_path == entry.nas_path
+
+
+def test_place_finds_a_free_name_or_the_same_file(tmp_path):
+    from fuji_sync.sync import place
+
+    (tmp_path / "A.JPG").write_bytes(b"other")
+    (tmp_path / "A_2.JPG").write_bytes(b"other too")
+    (tmp_path / "x.part").write_bytes(b"new")
+    assert place(tmp_path / "x.part", tmp_path / "A.JPG") == tmp_path / "A_3.JPG"
+    (tmp_path / "y.part").write_bytes(b"other too")
+    assert place(tmp_path / "y.part", tmp_path / "A.JPG") == tmp_path / "A_2.JPG"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["A.JPG", "A_2.JPG", "A_3.JPG"]

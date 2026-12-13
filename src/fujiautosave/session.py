@@ -105,11 +105,13 @@ class AutoSaveSession:
         await self._conn.transaction(Op.SET_DEVICE_PROP_VALUE, (Prop.PROGRESS,),
                                      pack_string(progress_text(done, total, error)))
 
-    async def download(self, obj: ObjectInfo, offset: int = 0) -> AsyncIterator[bytes]:
-        """Stream the file from `offset` on, in chunks of up to 1 MiB."""
-        current = await self.object_info(obj.handle)
-        if (current.filename, current.size, current.captured) != (obj.filename, obj.size, obj.captured):
-            raise ObjectChanged(f"handle {obj.handle} is now {current.filename}, expected {obj.filename}")
+    async def download(self, obj: ObjectInfo, offset: int = 0, check: bool = True) -> AsyncIterator[bytes]:
+        """Stream the file from `offset` on, in chunks of up to 1 MiB. `check` first reads the ObjectInfo again, to
+        make sure the handle still holds this file; skip it when `obj` was read just before."""
+        if check:
+            current = await self.object_info(obj.handle)
+            if (current.filename, current.size, current.captured) != (obj.filename, obj.size, obj.captured):
+                raise ObjectChanged(f"handle {obj.handle} is now {current.filename}, expected {obj.filename}")
         position = offset
         while position < obj.size:
             length = min(CHUNK_SIZE, obj.size - position)

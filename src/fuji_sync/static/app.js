@@ -123,7 +123,7 @@ welcome.addEventListener("close", () => {
 // Status
 const PHASES = {
   starting: "Camera connected...", preflight: "Checking NAS...", listing: "Reading the camera's file list...",
-  transferring: "Transferring", finishing: "Ending the session on the camera...",
+  transferring: "Transferring", marking: "Marking files as copied...", finishing: "Ending the session on the camera...",
 };
 const STEP_ICONS = { done: "✓", running: "", failed: "✗", stopped: "■" };
 
@@ -180,13 +180,14 @@ function renderStatus(s) {
   } else {
     $("#phase").innerHTML = `<strong>${esc(job.camera_name)}</strong> (${esc(job.address)}): ${esc(PHASES[job.phase] || job.phase)}`;
     $("#steps").innerHTML = renderSteps(job.steps);
-    $("#listing").hidden = job.phase !== "listing" || !job.list_total;
+    $("#listing").hidden = !job.list_total || !["listing", "marking", "transferring"].includes(job.phase);
     if (job.list_total) {
       $("#listing-bar").style.width = `${((100 * job.list_done) / job.list_total).toFixed(1)}%`;
-      $("#listing-stats").textContent = job.scan === "quick"
-        ? `Quick scan: ${job.list_done} newest of ${job.list_total} files read`
-        : `${job.list_done} of ${job.list_total} files read` +
-          (job.list_done ? `, about ${fmtDuration(((job.list_total - job.list_done) * (Date.now() / 1000 - job.started_at)) / job.list_done)} left` : "");
+      $("#listing-stats").textContent = job.phase === "listing"
+        ? `Looking for new files: ${job.list_done} newest of ${job.files_found} read`
+        : `${job.list_done} of ${job.list_total} files checked` +
+          (job.scan === "full" ? ` (full scan${job.scan_note ? `: ${job.scan_note}` : ""})` : "") +
+          (job.phase === "marking" ? `, ${job.files_new} marked as copied` : `, ${job.files_done} copied`);
     }
     const cur = job.current;
     $("#current").hidden = !cur;
@@ -197,18 +198,19 @@ function renderStatus(s) {
       $("#current-stats").textContent =
         `${fmtBytes(cur.bytes_done)} of ${fmtBytes(cur.bytes_total)} (${pct.toFixed(1)}%) at ${fmtBytes(cur.speed)}/s` +
         (cur.eta ? `, about ${fmtDuration(cur.eta)} left` : "");
-      $("#queue").textContent = `File ${job.queue_index} of ${job.files_new}`;
+      $("#queue").textContent = `File ${job.queue_index} of ${job.list_total} to check`;
     }
   }
   const last = s.last_job;
   if (last) {
     const outcome = last.phase === "done" ? '<span class="ok">succeeded</span>'
-      : last.phase === "stopped" ? '<span class="muted">stopped</span>' : '<span class="err">failed</span>';
+      : last.phase === "stopped" ? '<span class="muted">stopped</span>'
+      : last.phase === "ended" ? '<span class="muted">interrupted</span>' : '<span class="err">failed</span>';
     $("#last-job").innerHTML =
       `<div><strong>${esc(last.camera_name)}</strong> ${outcome} at ${fmtTime(last.finished_at)}</div>` +
       `<div>${esc(last.message)}</div>` +
       (last.error ? `<div class="err">${esc(last.error)}</div>` : "") +
-      `<div class="muted">${last.files_found} file(s) on the card, ${last.files_new} new, ${last.files_done} copied (${fmtBytes(last.bytes_done)})` +
+      `<div class="muted">${last.files_found} file(s) on the card, ${last.list_done} of ${last.list_total} checked, ${last.files_done} copied (${fmtBytes(last.bytes_done)})` +
       (last.scan ? `; ${esc(last.scan)} scan${last.scan_note ? ` (${esc(last.scan_note)})` : ""}` : "") + "</div>" +
       (last.steps?.length ? `<details><summary>Steps</summary><ol class="steps">${renderSteps(last.steps)}</ol></details>` : "");
   }

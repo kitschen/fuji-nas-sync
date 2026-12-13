@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS cameras (
     last_sync_at   REAL,
     last_error     TEXT,
     full_scan      INTEGER NOT NULL DEFAULT 0,  -- next transfer reads the whole card
-    last_full_scan_at REAL
+    last_full_scan_at REAL,
+    cursor_handle  INTEGER,               -- files 1..cursor_handle on the card are handled (copied or marked)
+    cursor_key     TEXT,                  -- the file at cursor_handle then, to notice when the handles shifted
+    cursor_full    INTEGER NOT NULL DEFAULT 0   -- the cursor belongs to an unfinished full scan
 );
 CREATE TABLE IF NOT EXISTS transferred (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,6 +41,9 @@ CREATE TABLE IF NOT EXISTS transferred (
 CAMERA_COLUMNS = [
     ("full_scan", "INTEGER NOT NULL DEFAULT 0"),
     ("last_full_scan_at", "REAL"),
+    ("cursor_handle", "INTEGER"),
+    ("cursor_key", "TEXT"),
+    ("cursor_full", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 FileKey = tuple[str, str, int]  # filename, captured, size
@@ -56,6 +62,9 @@ class Camera:
     last_error: str | None
     full_scan: bool = False
     last_full_scan_at: float | None = None
+    cursor_handle: int | None = None
+    cursor_key: str | None = None
+    cursor_full: bool = False
 
 
 CAMERA_FIELDS = set(Camera.__dataclass_fields__)
@@ -132,6 +141,8 @@ class Database:
             if value is not None:
                 value = int(value) if isinstance(value, bool) else value
                 changed += self._execute(f"UPDATE cameras SET {column} = ? WHERE camera_id = ?", (value, camera_id))
+        if full_scan or mark_existing:
+            self.clear_cursor(camera_id)  # start again at the first file
         return changed > 0
 
     def record_camera_seen(self, camera_id: str) -> None:
@@ -146,6 +157,14 @@ class Database:
         self._execute("UPDATE cameras SET last_full_scan_at = ?, full_scan = 0 WHERE camera_id = ?",
                       (time.time(), camera_id))
 
+    def set_cursor(self, camera_id: str, handle: int, key: str, full: bool) -> None:
+        self._execute("UPDATE cameras SET cursor_handle = ?, cursor_key = ?, cursor_full = ? WHERE camera_id = ?",
+                      (handle, key, int(full), camera_id))
+
+    def clear_cursor(self, camera_id: str) -> None:
+        self._execute("UPDATE cameras SET cursor_handle = NULL, cursor_key = NULL, cursor_full = 0 "
+                      "WHERE camera_id = ?", (camera_id,))
+
     def delete_camera(self, camera_id: str) -> bool:
         return self._execute("DELETE FROM cameras WHERE camera_id = ?", (camera_id,)) > 0
 
@@ -153,7 +172,8 @@ class Database:
     def _camera(row: sqlite3.Row) -> Camera:
         values = {k: row[k] for k in row.keys() if k in CAMERA_FIELDS}  # databases may have dropped columns
         return Camera(**{**values, "enabled": bool(row["enabled"]), "mark_existing": bool(row["mark_existing"]),
-                         "full_scan": bool(row["full_scan"])})
+                         "full_scan": bool(row["full_scan"]),
+                         "cursor_full": bool(values.get("cursor_full"))})
 
     # Transferred files
 
@@ -211,5 +231,5 @@ class Database:
         if camera_id:
             self.update_camera(camera_id, full_scan=True)
             return self._execute("DELETE FROM transferred WHERE camera_id = ?", (camera_id,))
-        self._execute("UPDATE cameras SET full_scan = 1")
+        self._execute("UPDATE cameras SET full_scan = 1, cursor_handle = NULL, cursor_key = NULL, cursor_full = 0")
         return self._execute("DELETE FROM transferred")
