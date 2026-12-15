@@ -23,7 +23,10 @@ CREATE TABLE IF NOT EXISTS cameras (
     last_full_scan_at REAL,
     cursor_handle  INTEGER,               -- files 1..cursor_handle on the card are handled (copied or marked)
     cursor_key     TEXT,                  -- the file at cursor_handle then, to notice when the handles shifted
-    cursor_full    INTEGER NOT NULL DEFAULT 0   -- the cursor belongs to an unfinished full scan
+    cursor_full    INTEGER NOT NULL DEFAULT 0,  -- the cursor belongs to an unfinished full scan
+    stuck_key      TEXT,                  -- file the camera stopped answering on (cursor key format)
+    stuck_count    INTEGER NOT NULL DEFAULT 0,  -- sessions in a row that ended on stuck_key
+    skipped        TEXT NOT NULL DEFAULT ''     -- files given up on, one cursor key per line
 );
 CREATE TABLE IF NOT EXISTS transferred (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -44,6 +47,9 @@ CAMERA_COLUMNS = [
     ("cursor_handle", "INTEGER"),
     ("cursor_key", "TEXT"),
     ("cursor_full", "INTEGER NOT NULL DEFAULT 0"),
+    ("stuck_key", "TEXT"),
+    ("stuck_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("skipped", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 FileKey = tuple[str, str, int]  # filename, captured, size
@@ -65,6 +71,13 @@ class Camera:
     cursor_handle: int | None = None
     cursor_key: str | None = None
     cursor_full: bool = False
+    stuck_key: str | None = None
+    stuck_count: int = 0
+    skipped: str = ""
+
+    @property
+    def skipped_keys(self) -> list[str]:
+        return [k for k in self.skipped.split("\n") if k]
 
 
 CAMERA_FIELDS = set(Camera.__dataclass_fields__)
@@ -143,6 +156,8 @@ class Database:
                 changed += self._execute(f"UPDATE cameras SET {column} = ? WHERE camera_id = ?", (value, camera_id))
         if full_scan or mark_existing:
             self.clear_cursor(camera_id)  # start again at the first file
+        if full_scan:
+            self.clear_skipped(camera_id)  # and give skipped files another try
         return changed > 0
 
     def record_camera_seen(self, camera_id: str) -> None:
@@ -165,6 +180,28 @@ class Database:
         self._execute("UPDATE cameras SET cursor_handle = NULL, cursor_key = NULL, cursor_full = 0 "
                       "WHERE camera_id = ?", (camera_id,))
 
+    def record_stuck(self, camera_id: str, key: str) -> int:
+        """The camera stopped answering while sending `key`. Returns how many sessions in a row ended on it."""
+        camera = self.get_camera(camera_id)
+        count = camera.stuck_count + 1 if camera and camera.stuck_key == key else 1
+        self._execute("UPDATE cameras SET stuck_key = ?, stuck_count = ? WHERE camera_id = ?", (key, count, camera_id))
+        return count
+
+    def clear_stuck(self, camera_id: str) -> None:
+        self._execute("UPDATE cameras SET stuck_key = NULL, stuck_count = 0 WHERE camera_id = ?", (camera_id,))
+
+    def add_skipped(self, camera_id: str, key: str) -> None:
+        camera = self.get_camera(camera_id)
+        keys = camera.skipped_keys if camera else []
+        if key not in keys:
+            keys.append(key)
+        self._execute("UPDATE cameras SET skipped = ?, stuck_key = NULL, stuck_count = 0 WHERE camera_id = ?",
+                      ("\n".join(keys), camera_id))
+
+    def clear_skipped(self, camera_id: str) -> None:
+        self._execute("UPDATE cameras SET skipped = '', stuck_key = NULL, stuck_count = 0 WHERE camera_id = ?",
+                      (camera_id,))
+
     def delete_camera(self, camera_id: str) -> bool:
         return self._execute("DELETE FROM cameras WHERE camera_id = ?", (camera_id,)) > 0
 
@@ -173,7 +210,8 @@ class Database:
         values = {k: row[k] for k in row.keys() if k in CAMERA_FIELDS}  # databases may have dropped columns
         return Camera(**{**values, "enabled": bool(row["enabled"]), "mark_existing": bool(row["mark_existing"]),
                          "full_scan": bool(row["full_scan"]),
-                         "cursor_full": bool(values.get("cursor_full"))})
+                         "cursor_full": bool(values.get("cursor_full")), "skipped": values.get("skipped") or "",
+                         "stuck_count": values.get("stuck_count") or 0})
 
     # Transferred files
 
@@ -231,5 +269,6 @@ class Database:
         if camera_id:
             self.update_camera(camera_id, full_scan=True)
             return self._execute("DELETE FROM transferred WHERE camera_id = ?", (camera_id,))
-        self._execute("UPDATE cameras SET full_scan = 1, cursor_handle = NULL, cursor_key = NULL, cursor_full = 0")
+        self._execute("UPDATE cameras SET full_scan = 1, cursor_handle = NULL, cursor_key = NULL, cursor_full = 0, "
+                      "skipped = '', stuck_key = NULL, stuck_count = 0")
         return self._execute("DELETE FROM transferred")

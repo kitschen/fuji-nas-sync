@@ -413,12 +413,12 @@ async def test_camera_that_stops_answering(service, db, ports, target, monkeypat
     original = sync_module.SyncService._transfer
     calls = 0
 
-    async def silent_after_two(self, job, session, obj, dest):
+    async def silent_after_two(self, job, session, obj, dest, **kw):
         nonlocal calls
         calls += 1
         if calls == 3:
             raise TimeoutError()
-        return await original(self, job, session, obj, dest)
+        return await original(self, job, session, obj, dest, **kw)
 
     monkeypatch.setattr(sync_module.SyncService, "_transfer", silent_after_two)
     async with FakeCamera(files, ports=ports) as camera:
@@ -472,6 +472,85 @@ async def test_skip_card_continues_after_a_cut(service, db, ports, target):
     cam = db.get_camera(CAMERA_ID)
     assert not cam.mark_existing and cam.last_full_scan_at is not None
     assert db.list_transferred(CAMERA_ID)[1] == 30 and nas_files(target) == {}
+
+
+async def test_file_the_camera_cannot_send_is_skipped(service, db, ports, target, monkeypatch):
+    """Seen on the X-E2: it went silent on DSCF0856.JPG in three sessions in a row, so the card got stuck there."""
+    files = card(5)
+    original = sync_module.SyncService._transfer
+
+    async def silent_on_the_third(self, job, session, obj, dest, **kw):
+        if obj.filename == "DSCF0002.JPG":
+            raise TimeoutError()
+        return await original(self, job, session, obj, dest, **kw)
+
+    monkeypatch.setattr(sync_module.SyncService, "_transfer", silent_on_the_third)
+    async with FakeCamera(files, ports=ports) as camera:
+        log, job = await autosave(service, camera)
+        assert job.phase == "ended" and job.files_done == 2 and "skips it" not in job.error
+        assert "copies DSCF0002.JPG again from the start" in job.error
+        log, job = await autosave(service, camera)
+        assert job.phase == "ended" and job.files_done == 0
+        log, job = await autosave(service, camera)
+        assert "failed on DSCF0002.JPG 3 times in a row, so the next transfer skips it" in job.error
+
+        log, job = await autosave(service, camera)
+        assert (job.phase, job.files_done, job.skipped) == ("done", 2, ["DSCF0002.JPG"])
+        assert "Skipped DSCF0002.JPG" in job.message
+        cam = db.get_camera(CAMERA_ID)
+        assert [k.split("|")[0] for k in cam.skipped_keys] == ["DSCF0002.JPG"] and cam.stuck_key is None
+
+        log, job = await autosave(service, camera)  # stays skipped, nothing new
+        assert (job.files_done, job.skipped) == (0, [])
+
+        monkeypatch.undo()
+        db.update_camera(CAMERA_ID, full_scan=True)  # the "Full scan" button tries skipped files again
+        log, job = await autosave(service, camera)
+        assert (job.phase, job.files_done) == ("done", 1)
+        assert db.get_camera(CAMERA_ID).skipped == ""
+    assert len(nas_files(target)) == 5
+
+
+async def test_a_single_failure_is_retried(service, db, ports, target, monkeypatch):
+    files = card(3)
+    original = sync_module.SyncService._transfer
+    fail = True
+
+    async def once(self, job, session, obj, dest, **kw):
+        nonlocal fail
+        if obj.filename == "DSCF0001.JPG" and fail:
+            fail = False
+            raise TimeoutError()
+        return await original(self, job, session, obj, dest, **kw)
+
+    monkeypatch.setattr(sync_module.SyncService, "_transfer", once)
+    async with FakeCamera(files, ports=ports) as camera:
+        await autosave(service, camera)
+        assert db.get_camera(CAMERA_ID).stuck_count == 1
+        log, job = await autosave(service, camera)
+    assert (job.files_done, job.skipped) == (2, [])
+    assert db.get_camera(CAMERA_ID).stuck_key is None
+
+
+async def test_failed_file_starts_over(service, db, ports, files, target):
+    """After the camera went silent on a file, its partial download is not resumed but started again."""
+    folder = target / "Fujifilm/X-E2 TEST/2026-10-31"
+    folder.mkdir(parents=True)
+    part = folder / "DSCF2094.MOV.20261031T153810.part"
+    part.write_bytes(b"x" * 0x100000)  # left by the session that failed
+    db.register_camera(CAMERA_ID, "X-E2")
+    for f in files[:2]:
+        db.add_transferred(CAMERA_ID, f.filename, f.captured.isoformat(), len(f.data), "")
+    db.record_full_scan(CAMERA_ID)
+    mov = files[2]
+    db.record_stuck(CAMERA_ID, f"{mov.filename}|{mov.captured.isoformat()}|{len(mov.data)}")
+    async with FakeCamera(files, ports=ports) as camera:
+        log, job = await autosave(service, camera)
+    assert (job.phase, job.files_done) == ("done", 1)
+    reads = [p for op, p in log.requests if op == Op.GET_PARTIAL_OBJECT]
+    assert reads[0][1] == 0
+    assert (folder / "DSCF2094.MOV").read_bytes() == mov.data and not part.exists()
+    assert db.get_camera(CAMERA_ID).stuck_key is None
 
 
 def test_buttons_reset_the_cursor(db):

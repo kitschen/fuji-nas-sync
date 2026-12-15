@@ -271,10 +271,11 @@ async function loadCameras() {
       <td>${fmtTime(c.last_sync_at)}${c.last_error ? `<div class="err">${esc(c.last_error)}</div>` : ""}
         ${c.mark_existing ? '<div class="muted">Next transfer: mark the card as copied</div>' : ""}
         ${c.full_scan ? '<div class="muted">Next transfer: full scan</div>' : ""}
+        ${c.skipped ? `<div class="err small">Skipped, the camera could not send: ${esc(c.skipped.split("\n").map((k) => k.split("|")[0]).join(", "))}</div>` : ""}
         ${c.last_full_scan_at ? `<div class="muted small">Last full scan ${fmtTime(c.last_full_scan_at)}</div>` : ""}</td>
       <td><input type="checkbox" ${c.enabled ? "checked" : ""} data-enable="${id}"></td>
       <td><button data-skip="${id}" data-on="${c.mark_existing ? 0 : 1}" title="On the next transfer, mark the photos on the card as copied without copying them">${c.mark_existing ? "Don't skip" : "Skip card"}</button>
-        <button data-full="${id}" data-on="${c.full_scan ? 0 : 1}" title="On the next transfer, read the whole card instead of only the newest files">${c.full_scan ? "Quick scan" : "Full scan"}</button>
+        <button data-full="${id}" data-on="${c.full_scan ? 0 : 1}" title="On the next transfer, read the whole card instead of only the newest files, and try skipped files again">${c.full_scan ? "Quick scan" : "Full scan"}</button>
         <button class="danger" data-forget="${id}">Forget</button></td>
     </tr>`;
   }).join("") || '<tr><td colspan="6" class="muted">No camera registered yet.</td></tr>';

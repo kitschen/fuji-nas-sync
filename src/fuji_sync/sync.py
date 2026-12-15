@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 QUICK_SCAN_LIMIT = 400  # newest files a quick scan reads looking for a copied one (about 100 s) before it gives up
 KEEPALIVE_EVERY = 20  # PC AutoSave polls the events list now and then while reading object infos
+SKIP_AFTER = 3  # sessions in a row the camera stopped answering on the same file before it is skipped
 
 
 class Busy(RuntimeError):
@@ -89,6 +90,8 @@ class Job:
     bytes_done: int = 0
     queue_index: int = 0
     current: FileProgress | None = None
+    current_key: str = ""  # the file being copied, to notice a file the camera cannot send
+    skipped: list[str] = field(default_factory=list)  # files skipped in this session
     steps: list[Step] = field(default_factory=list)
     error: str | None = None
 
@@ -327,6 +330,15 @@ class SyncService:
             job.phase = "ended"
             job.error = (f"The camera stopped answering after {job.files_done} file(s), {minutes:.0f} minutes into "
                          "the session. The next transfer continues where this one stopped.")
+            if job.current_key:
+                filename = job.current_key.split("|")[0]
+                times = self.db.record_stuck(camera.camera_id, job.current_key)
+                logger.warning("camera %s stopped answering while sending %s (%d time(s) in a row)",
+                               camera.name, filename, times)
+                if times >= SKIP_AFTER:
+                    job.error += f" It failed on {filename} {times} times in a row, so the next transfer skips it."
+                else:
+                    job.error += f" The next transfer copies {filename} again from the start."
         except Exception as e:
             logger.exception("transfer from %s failed", camera.name)
             job.end_step(e)
@@ -382,6 +394,8 @@ class SyncService:
         mark = camera.mark_existing
         total = count - first + 1
         done_keys = self.db.transferred_keys(camera.camera_id)
+        skipped = set(camera.skipped_keys)
+        stuck_key, stuck_count = camera.stuck_key, camera.stuck_count
         job.list_total, job.list_done = total, 0
 
         job.phase = "marking" if mark else "transferring"
@@ -392,7 +406,15 @@ class SyncService:
             obj = read.pop(handle, None) or await session.object_info(handle)
             since_poll += 1
             key = file_key(obj)
-            if key not in done_keys:
+            ckey = cursor_key(obj)
+            if ckey in skipped:
+                pass
+            elif not mark and ckey == stuck_key and stuck_count >= SKIP_AFTER:
+                logger.warning("skipping %s: the camera stopped answering on it %d times", obj.filename, stuck_count)
+                self.db.add_skipped(camera.camera_id, ckey)
+                skipped.add(ckey)
+                job.skipped.append(obj.filename)
+            elif key not in done_keys:
                 job.files_new += 1
                 if mark:
                     self.db.add_transferred_many(camera.camera_id, [key])
@@ -405,13 +427,20 @@ class SyncService:
                     job.step(step, f"File {index} of {total}: {obj.filename}")
                     await session.set_progress(index - 1, total)  # as PC AutoSave: before each file
                     dest = destination(cfg.nas.target_dir, cfg.storage.layout, camera, obj)
-                    dest = await self._transfer(job, session, obj, dest)
+                    job.current_key = ckey
+                    # The camera stopped answering on this file last time: start it over instead of resuming the
+                    # partial download at an offset
+                    dest = await self._transfer(job, session, obj, dest, fresh=ckey == stuck_key)
+                    job.current_key = ""
+                    if stuck_key == ckey:
+                        self.db.clear_stuck(camera.camera_id)
+                        stuck_key = None
                     self.db.add_transferred(camera.camera_id, *key, str(dest))
                     job.files_done += 1
                     job.bytes_done += obj.size
                     since_poll = 0
                 done_keys.add(key)
-            self.db.set_cursor(camera.camera_id, handle, cursor_key(obj), full)
+            self.db.set_cursor(camera.camera_id, handle, ckey, full)
             job.list_done = index
             if mark:
                 job.step(step, f"{index} of {total} checked, {job.files_new} marked as copied")
@@ -435,6 +464,9 @@ class SyncService:
         await self._finish(job, session, total, total)
         job.message = f"Transferred {job.files_done} file(s) from {camera.name}" if job.files_done else \
             f"No new files on {camera.name}"
+        if job.skipped:
+            job.message += (f". Skipped {', '.join(job.skipped)}: the camera stopped answering every time it sent "
+                            "it (Full scan in the Cameras tab tries again)")
 
     def _full_scan_reason(self, camera: Camera) -> str | None:
         """Why the card must be walked from the first file, or None for a quick scan."""
@@ -516,14 +548,15 @@ class SyncService:
         job.step("list", f"{len(read)} newest file(s) read, {count - first + 1} new")
         return first, first == 1, read
 
-    async def _transfer(self, job: Job, session: AutoSaveSession, obj: ObjectInfo, dest: Path) -> Path:
+    async def _transfer(self, job: Job, session: AutoSaveSession, obj: ObjectInfo, dest: Path,
+                        fresh: bool = False) -> Path:
         """Copy into a .part file, resuming one left by an interrupted transfer, then rename it to `dest`, or to a
         free name if a different file is there already. Returns where the file ended up."""
         dest.parent.mkdir(parents=True, exist_ok=True)
         # Named after the capture time too: two photos with the same file name must not resume into each other
         stamp = obj.captured.strftime("%Y%m%dT%H%M%S") if obj.captured else "undated"
         part = dest.with_name(f"{dest.name}.{stamp}.part")
-        offset = part.stat().st_size if part.exists() else 0
+        offset = part.stat().st_size if part.exists() and not fresh else 0
         if offset > obj.size:
             offset = 0
         progress = job.current = FileProgress(obj.filename, str(dest), offset, obj.size, resumed_from=offset)

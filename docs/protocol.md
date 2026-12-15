@@ -196,10 +196,16 @@ the firmware update changes nothing for us, and the movie error is still on the 
 - Whether ObjectInfo can be read faster on a full card (pipelining, or GetObjectHandles 0x1007 /
   GetObjectPropList, which PC AutoSave never uses).
 - Camera timeout when the destination is slow (NAS write stalls).
-- Session length: on 2026-12-13 (card with 4595 files, firmware 4.11) the X-E2 stopped answering about 12 minutes
-  into the session, in the middle of reading the file list or right after it, while we were still sending requests,
-  and showed "completed". Whether this is a fixed limit is not known yet. fuji_sync therefore copies each file as
-  it reads it and keeps a cursor (last handled handle and its file), so the next session continues there.
+- Session length: on 2026-12-13 (card with 4595 files, firmware 4.11) five sessions that only read ObjectInfos
+  ended about 12.5 minutes in: the X-E2 stopped answering while we were still sending requests and showed
+  "completed". A session that downloads as it reads ran for almost four hours (about 3,300 files), so the limit
+  seems to be on reading without downloading, not on the session. fuji_sync copies each file as it reads it and
+  keeps a cursor (last handled handle and its file), so the next session continues there.
+- A file the camera cannot send: from 2026-12-14 the X-E2 went silent (no answer to `GetPartialObject`, then
+  "Connection lost" on the camera) on `DSCF0856.JPG` in three sessions in a row; the file before it came fine.
+  The photo shows fine on the camera. Our retries resumed the partial download at an offset; resuming had only
+  been tested against the fake camera. fuji_sync now starts such a file again at offset 0, and skips it only
+  after three such sessions in a row.
 - Whether `GetDeviceInfo` (serial number) is allowed in AutoSave mode; PC AutoSave never calls it.
 - Whether the camera really puts new files into freed places (the handle 9 observation), and whether file order
   otherwise follows shooting order on a card with many folders. On 2026-11-01 (firmware 4.11), deleting 2 photos and

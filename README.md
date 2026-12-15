@@ -23,9 +23,11 @@ tested against a simulated camera.
 The camera and the Pi must be in the same subnet, because the camera finds the Pi by broadcast.
 
 Reading a file's details takes about a quarter of a second, so reading a full card (4000 photos) takes about 17
-minutes, and the X-E2 stops answering about 12 minutes into a session. So the Pi copies each new file as soon as it
-finds it and remembers where it stopped; the next PC AUTO SAVE continues there. A big card is copied over several
-sessions.
+minutes, and the X-E2 stops answering after about 12 minutes of reading without a download. So the Pi copies each
+new file as soon as it finds it (one session copied 3,300 photos in four hours) and remembers where it stopped; the
+next PC AUTO SAVE continues there. If the camera stops answering while sending a file, the next transfer copies
+that file again from the start. After three failures in a row on the same file it is skipped and shown in the
+Cameras tab; *Full scan* tries it again.
 
 The camera adds new photos at the end of its list, also after photos were deleted, so normally the Pi only checks
 the file where the last transfer stopped and copies everything after it (usually under a second). If that file has
