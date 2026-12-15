@@ -41,12 +41,11 @@ class FileProgress:
     bytes_done: int = 0
     bytes_total: int | None = None
     started_at: float = field(default_factory=time.time)
-    resumed_from: int = 0
 
     @property
     def speed(self) -> float:
         elapsed = time.time() - self.started_at
-        return (self.bytes_done - self.resumed_from) / elapsed if elapsed > 0 else 0.0
+        return self.bytes_done / elapsed if elapsed > 0 else 0.0
 
 
 STEP_LABELS = {
@@ -291,7 +290,7 @@ class SyncService:
     # Transfers
 
     def stop_transfer(self) -> bool:
-        """Cancel the running transfer. Copied files stay recorded; the partial file is resumed next time."""
+        """Cancel the running transfer. Copied files stay recorded; the next transfer continues after them."""
         if self.job is None or self._task is None or self._task.done():
             return False
         self.job.message = "Stopping..."
@@ -428,9 +427,7 @@ class SyncService:
                     await session.set_progress(index - 1, total)  # as PC AutoSave: before each file
                     dest = destination(cfg.nas.target_dir, cfg.storage.layout, camera, obj)
                     job.current_key = ckey
-                    # The camera stopped answering on this file last time: start it over instead of resuming the
-                    # partial download at an offset
-                    dest = await self._transfer(job, session, obj, dest, fresh=ckey == stuck_key)
+                    dest = await self._transfer(job, session, obj, dest)
                     job.current_key = ""
                     if stuck_key == ckey:
                         self.db.clear_stuck(camera.camera_id)
@@ -548,23 +545,20 @@ class SyncService:
         job.step("list", f"{len(read)} newest file(s) read, {count - first + 1} new")
         return first, first == 1, read
 
-    async def _transfer(self, job: Job, session: AutoSaveSession, obj: ObjectInfo, dest: Path,
-                        fresh: bool = False) -> Path:
-        """Copy into a .part file, resuming one left by an interrupted transfer, then rename it to `dest`, or to a
-        free name if a different file is there already. Returns where the file ended up."""
+    async def _transfer(self, job: Job, session: AutoSaveSession, obj: ObjectInfo, dest: Path) -> Path:
+        """Copy into a .part file, then rename it to `dest`, or to a free name if a different file is there already.
+        Returns where the file ended up.
+
+        Always from the first byte: the X-E2 does not answer a GetPartialObject that starts in the middle of a file
+        it has not sent from the start in this session (a download cut off at 5 MiB could not be resumed in two
+        sessions; see docs/protocol.md). A .part left by an interrupted transfer is overwritten."""
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # Named after the capture time too: two photos with the same file name must not resume into each other
         stamp = obj.captured.strftime("%Y%m%dT%H%M%S") if obj.captured else "undated"
         part = dest.with_name(f"{dest.name}.{stamp}.part")
-        offset = part.stat().st_size if part.exists() and not fresh else 0
-        if offset > obj.size:
-            offset = 0
-        progress = job.current = FileProgress(obj.filename, str(dest), offset, obj.size, resumed_from=offset)
-        with part.open("r+b" if offset else "wb") as fp:
-            fp.seek(offset)
-            fp.truncate()
+        progress = job.current = FileProgress(obj.filename, str(dest), 0, obj.size)
+        with part.open("wb") as fp:
             try:
-                async for chunk in session.download(obj, offset, check=False):
+                async for chunk in session.download(obj, check=False):
                     await asyncio.to_thread(fp.write, chunk)
                     progress.bytes_done += len(chunk)
             finally:

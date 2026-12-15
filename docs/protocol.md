@@ -201,11 +201,13 @@ the firmware update changes nothing for us, and the movie error is still on the 
   "completed". A session that downloads as it reads ran for almost four hours (about 3,300 files), so the limit
   seems to be on reading without downloading, not on the session. fuji_sync copies each file as it reads it and
   keeps a cursor (last handled handle and its file), so the next session continues there.
-- A file the camera cannot send: from 2026-12-14 the X-E2 went silent (no answer to `GetPartialObject`, then
-  "Connection lost" on the camera) on `DSCF0856.JPG` in three sessions in a row; the file before it came fine.
-  The photo shows fine on the camera. Our retries resumed the partial download at an offset; resuming had only
-  been tested against the fake camera. fuji_sync now starts such a file again at offset 0, and skips it only
-  after three such sessions in a row.
+- **No resume in the middle of a file.** On 2026-12-14 the camera's battery ran empty while it sent
+  `DSCF0856.JPG` (about 5.5 MB), after 5 MiB (five 1 MiB chunks). In the next two sessions we asked for the rest
+  with `GetPartialObject(h, 0x500000, ...)` as the first request for that file; both times the X-E2 never
+  answered, and showed "Connection lost" after our 30 s timeout. Within a session it serves every offset (each file
+  ends with a short chunk at a non-zero offset), but apparently only after the file was read from offset 0.
+  fuji_sync therefore always downloads a file from the start, and skips a file only if the camera stops answering
+  on it in three sessions in a row.
 - Whether `GetDeviceInfo` (serial number) is allowed in AutoSave mode; PC AutoSave never calls it.
 - Whether the camera really puts new files into freed places (the handle 9 observation), and whether file order
   otherwise follows shooting order on a card with many folders. On 2026-11-01 (firmware 4.11), deleting 2 photos and

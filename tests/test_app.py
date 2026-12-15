@@ -161,7 +161,7 @@ async def test_not_enough_space(service, nas, ports, files, target):
     assert nas_files(target) == {}
 
 
-async def test_stop_then_resume(service, db, ports, files, target, monkeypatch):
+async def test_stop_then_start_the_file_over(service, db, ports, files, target, monkeypatch):
     class StopAfterFirstChunk(sync_module.FileProgress):
         def __setattr__(self, name, value):
             super().__setattr__(name, value)
@@ -180,7 +180,7 @@ async def test_stop_then_resume(service, db, ports, files, target, monkeypatch):
         log, job = await autosave(service, camera)
         assert job.phase == "done" and job.files_done == 1
         reads = [p for op, p in log.requests if op == Op.GET_PARTIAL_OBJECT]
-        assert reads[0][1] == 0x100000  # resumed after the part already on the NAS
+        assert reads[0][1] == 0  # from the start: the X-E2 does not resume in the middle of a file
     assert nas_files(target)["Fujifilm/X-E2 TEST/2026-10-31/DSCF2094.MOV"] == files[2].data
     assert not part.exists()
 
